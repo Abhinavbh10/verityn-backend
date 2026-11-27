@@ -171,12 +171,29 @@ module.exports = async function handler(req, res) {
             + (cityOnly
                 ? ('THE POOL. Every article in this pool is from ' + (cityNameStr || locationStr) + ' hyperlocal news sources. Your only job is to pick the ' + pickCount + ' stories that most matter to a reader living in ' + (cityNameStr || locationStr) + ' today. No quotas to balance — just pick the strongest ' + pickCount + '.\n\n'
 
-                + 'WHAT TO PREFER (in this order):\n'
-                + '1. Stories with concrete daily-life impact — transit changes, rent/Mietspiegel updates, named neighborhood incidents, local policy shifts, BVG/SWB/RMV strikes, Kita/Bürgeramt/Krankenkasse changes, energy bills, local labor strikes, public service openings, weekend events.\n'
-                + '2. Stories naming specific places, institutions, or people the reader recognises (named Kiez/Stadtteil, named transit lines, named local figures, named landmarks).\n'
-                + '3. Stories where a reader could plausibly take an action this week (avoid the U7 strike, book a Termin before deadline, check their Mietspiegel, plan for a festival).\n\n'
+                + 'TOPIC BALANCE (hard rules, check them before you answer):\n'
+                + '- TRANSPORT (S-Bahn, U-Bahn, BVG, trams, trains, roads, bike lanes, airport, traffic accidents): MAXIMUM 1 story out of ' + pickCount + '. The only exception is a city-wide strike, network shutdown, or fare/ticket-price change, which may be a 2nd. Transport is NEVER the lead unless it is a city-wide strike or shutdown.\n'
+                + '- No more than 2 stories on any single topic.\n'
+                + '- Cover at least 4 different topics across the picks, drawn from the list below.\n\n'
+
+                + 'TOPICS TO DRAW FROM (roughly in priority order):\n'
+                + '1. Housing and energy: rent, tenants, Nebenkosten, Mietspiegel, heating, district heating, new building, energy bills.\n'
+                + '2. Money and cost of living: prices, taxes, wages, pensions, Krankenkasse costs, fuel, insolvencies, banking, benefits (Wohngeld, Bürgergeld).\n'
+                + '3. Work, visas and migration: visa and residence-permit rules, citizenship, Blue Card, the job market, layoffs, labour disputes, startups and tech employers.\n'
+                + '4. Health: hospitals, Krankenkassen, doctors, public-health warnings, heat and health.\n'
+                + '5. Families and education: Kita and daycare, schools, teachers, universities, children\'s services.\n'
+                + '6. Politics and public policy that changes residents\' lives: Senate decisions, new laws, elections and who can vote, budgets that cut or fund services.\n'
+                + '7. Safety: policing and justice ONLY when it is a policy or pattern story. Skip single incidents with no wider meaning.\n'
+                + '8. City life: events, festivals, parks, lakes, markets, culture, food, things to do this week.\n'
+                + '9. Environment: heat, water, green space, pests, climate measures with a local impact.\n'
+                + '10. Transport: capped, see the rule above.\n\n'
+
+                + 'TIE-BREAKERS between stories of equal weight:\n'
+                + '- Prefer stories naming specific places, institutions, or people the reader recognises.\n'
+                + '- Prefer stories where a reader could plausibly act this week (book a Termin before a deadline, check their Nebenkosten bill, plan for an event).\n\n'
 
                 + 'WHAT TO AVOID:\n'
+                + '- Routine single-line S-Bahn or U-Bahn delays, signal faults, and one-day disruptions. They are noise unless the whole network is affected.\n'
                 + '- Politician severance payouts, university building closures, abstract budget items, pure ceremonial politics — these are technically local but readers do not feel them.\n'
                 + '- Stories that are mostly about another city even if they mention ' + (cityNameStr || locationStr) + ' once.\n'
                 + '- Sports coverage of away games against other cities.\n'
