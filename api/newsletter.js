@@ -966,6 +966,148 @@ var CITY_PLACE_PATTERNS = {
 // Money / cost keywords. Hits any of these and an article enters MONEY bucket.
 var MONEY_PATTERN = /\b(euro|euros|cent|cents|miete|mieten|mietpreis|mietendeckel|wohngeld|b[uü]rgergeld|krankenkasse|krankenversicherung|steuer|steuern|steuererkl|tax|taxes|gehalt|salar(y|ies)|lohn|l[oö]hne|wage|wages|sparkasse|bank account|hypothek|mortgage|kredit|credit|bvg ticket|deutschlandticket|9[\s-]?euro|49[\s-]?euro|gas price|fuel price|petrol|gasoline|pump|strom|stromkosten|gaspreis|heizkosten|heizung|inflation|inflate|recession|rezession|gdp|bip|wirtschaft.*wachs|rent|rents|rental|cost of living|living cost|grocer|preis|preise|prices|cheaper|expensive|teurer|billiger|pension|rente|sozialversicherung|btw|vat|mwst|mehrwertsteuer|hartz|grundsicherung|kindergeld|elterngeld|wohnung.*preis|housing.*cost|verdienen|earn|paycheck|netto|brutto|netz.*entgelt|tariff|gehaltserh|payroll)\b/i;
 
+// ── Topic balance (Nov 2026) ───────────────────────────────────────────────
+// Problem this solves: the headline place-filter and the pick prompt both
+// favoured transit vocabulary (BVG / S-Bahn / U-Bahn), so transport stories
+// crowded out rent, Kita, health, work and policy stories. These helpers
+// classify stories by topic so we can cap transport and keep each issue varied
+// in CODE, regardless of what the model picks. First matching pattern wins.
+var TOPIC_PATTERNS = [
+    ['transport', /\b(s-?bahn|u-?bahn|bvg|ringbahn|tram|trams|rail|railway|train|trains|bahn|[su]\d{1,2}|a\d{1,3}|hauptbahnhof|main station|train station|railway station|zoo station|ostbahnhof|bike lane|cycle lane|cycling|cyclist|bicycle|traffic|ring road|autobahn|motorway|highway|airport|public transport|commuter|commuters|road closure|collision|crash|accident|hit-and-run|pedestrian|motorcycle)\b/i],
+    ['safety', /\b(police|arrest|arrested|robbery|robbed|attack|attacked|stabbing|shooting|shot|murder|killed|dies|died|dead|injured|arson|fraud|trial|sentenced|charged|suspect|theft|stolen|brawl)\b/i],
+    ['housing', /\b(rent|rents|tenant|tenants|landlord|apartment|apartments|housing|mietspiegel|mietpreisbremse|nebenkosten|ancillary costs|heating|district heating|heat plan|energy bill|eviction|new-build|residential)\b/i],
+    ['education', /\b(school|schools|teacher|teachers|daycare|kita|kitas|student|students|university|universities|education|pupils?)\b/i],
+    ['health', /\b(health|hospital|hospitals|doctor|doctors|clinic|patients?|krankenkasse|pharmacy|medical|nursing|care home|measles|covid|vaccin\w*)\b/i],
+    ['work_visa', /\b(visa|residence permit|citizenship|naturali[sz]ation|immigration|migrant|migrants|asylum|work permit|blue card|jobs?|layoffs?|employers?|workers?|strike|union|unemployment)\b/i],
+    ['money', new RegExp(MONEY_PATTERN.source + '|\\b(fuel|costs?|discount|subsid\\w+|surcharge)\\b', 'i')],
+    ['politics', /\b(senate|senat|state election|election|elections|vote|voters|parliament|abgeordnetenhaus|bundestag|mayor|wegner|coalition|afd|cdu|spd|greens|linke|government|minister)\b/i],
+    ['environment', /\b(heat|heatwave|storm|weather|drought|climate|flood|forest fire|oak processionary|moth|lake|lakes|swimming|park|parks|trees|water|fountains?|summer)\b/i],
+    ['culture_events', /\b(festival|concert|exhibition|museum|theatre|theater|club|clubs|opera|cinema|film|marathon|market|event|events|pride|restaurant|michelin|food)\b/i],
+];
+// A transport story that affects the whole city is allowed past the cap.
+var TRANSPORT_MAJOR = /\b(strike|walkout|shutdown|network-wide|citywide|city-wide|fare|fares|price increase|ticket price|deutschlandticket|total outage|suspended|suspension)\b/i;
+var MAX_TRANSPORT_PER_ISSUE = 1;   // non-major transport stories in one issue
+var MAX_PER_TOPIC = 3;             // any single topic (except 'other') in one issue
+var MAX_TRANSPORT_IN_POOL = 3;     // non-major transport items kept in the pool sent to briefing
+
+function storyText(a) {
+    return ((a && a.headline) || '') + ' ' + ((a && a.summary) || '');
+}
+
+function classifyTopic(a) {
+    var text = storyText(a);
+    for (var i = 0; i < TOPIC_PATTERNS.length; i++) {
+        if (TOPIC_PATTERNS[i][1].test(text)) return TOPIC_PATTERNS[i][0];
+    }
+    return 'other';
+}
+
+function isMajorTransport(a) {
+    return TRANSPORT_MAJOR.test(storyText(a));
+}
+
+// Stories about everyday-life money, housing, health, kids, work. These pass
+// the pool filter even without a place name in the headline.
+function isResidentImpact(a) {
+    var t = classifyTopic(a);
+    return t === 'housing' || t === 'education' || t === 'health' || t === 'work_visa' || t === 'money';
+}
+
+function newTopicCounts() {
+    return { transportNonMajor: 0 };
+}
+
+function addTopicCount(counts, a) {
+    var t = classifyTopic(a);
+    counts[t] = (counts[t] || 0) + 1;
+    if (t === 'transport' && !isMajorTransport(a)) counts.transportNonMajor++;
+}
+
+function canAddStory(counts, a) {
+    var t = classifyTopic(a);
+    if (t === 'transport' && !isMajorTransport(a)) return counts.transportNonMajor < MAX_TRANSPORT_PER_ISSUE;
+    if (t !== 'other' && (counts[t] || 0) >= MAX_PER_TOPIC) return false;
+    return true;
+}
+
+// Keep the pool from being flooded with routine transit items. Order preserved.
+function capTransportInPool(articles, max) {
+    var kept = 0;
+    return articles.filter(function(a) {
+        if (classifyTopic(a) !== 'transport') return true;
+        if (isMajorTransport(a)) return true;
+        kept++;
+        return kept <= max;
+    });
+}
+
+// Choose `needed` candidates in order, respecting topic caps given the stories
+// already in the issue. Never returns fewer than possible: if caps block too
+// many, the remainder is filled from the skipped ones (a thin day still ships).
+function pickDiverse(candidates, needed, existing) {
+    var counts = newTopicCounts();
+    (existing || []).forEach(function(s) { addTopicCount(counts, s); });
+    var out = [], skipped = [];
+    for (var i = 0; i < candidates.length && out.length < needed; i++) {
+        if (canAddStory(counts, candidates[i])) {
+            out.push(candidates[i]);
+            addTopicCount(counts, candidates[i]);
+        } else {
+            skipped.push(candidates[i]);
+        }
+    }
+    for (var j = 0; j < skipped.length && out.length < needed; j++) out.push(skipped[j]);
+    return out;
+}
+
+// Safety net after the model picks. Enforces the transport cap and the per-topic
+// cap in code, swaps any excess for the best diverse pool story, and stops a
+// routine transit story from leading the issue.
+function rebalancePicks(picked, pool) {
+    var kept = [], dropped = 0, counts = newTopicCounts();
+    picked.forEach(function(s) {
+        if (canAddStory(counts, s)) { kept.push(s); addTopicCount(counts, s); }
+        else dropped++;
+    });
+
+    var result = kept;
+    if (dropped > 0) {
+        var pickedKeys = {};
+        picked.forEach(function(s) { if (s.headline) pickedKeys[s.headline.toLowerCase().trim()] = true; });
+        var candidates = pool.filter(function(a) {
+            var key = (a.headline || '').toLowerCase().trim();
+            return key && !pickedKeys[key];
+        });
+        var swaps = pickDiverse(candidates, dropped, kept).map(function(a) {
+            return {
+                headline: a.headline,
+                summary: a.summary || a.description || '',
+                body: a.summary || a.description || '',   // enrichStories rewrites body + why
+                why: '',
+                source: a.source,
+                sourceUrl: a.sourceUrl || a.url,
+                image: a.image || null,
+            };
+        });
+        console.log('[newsletter] topic rebalance: dropped ' + dropped + ' over-cap picks, swapped in ' + swaps.length);
+        result = kept.concat(swaps);
+    }
+
+    // A routine (non-major) transport story should not lead. Promote the first
+    // non-transport story to slot 1 instead.
+    if (result.length > 1 && classifyTopic(result[0]) === 'transport' && !isMajorTransport(result[0])) {
+        for (var k = 1; k < result.length; k++) {
+            if (classifyTopic(result[k]) !== 'transport') {
+                var lead = result.splice(k, 1)[0];
+                result.unshift(lead);
+                console.log('[newsletter] topic rebalance: replaced transport lead with "' + (lead.headline || '').slice(0, 60) + '"');
+                break;
+            }
+        }
+    }
+    return result;
+}
+
 function bucketArticles(articles, city) {
     var placePat = CITY_PLACE_PATTERNS[city] || CITY_PLACE_PATTERNS.berlin;
     var place = [], money = [], context = [];
@@ -1041,8 +1183,13 @@ async function buildCityPool(city, opts) {
     var afterCityFilter = allArticles.length;
     if (CITY_PLACE_PATTERNS[city] && !skipFilter) {
         var placePat = CITY_PLACE_PATTERNS[city];
+        // Keep a story if its headline names the place OR it is an everyday-life
+        // story (rent, Kita, health, work, cost of living). The old headline-only
+        // test starved non-transit service stories, because transit headlines
+        // almost always name a line or BVG while rent/Kita/health headlines rarely
+        // name a Kiez.
         var filtered = allArticles.filter(function(a) {
-            return placePat.test(a.headline || '');
+            return placePat.test(a.headline || '') || isResidentImpact(a);
         });
         if (filtered.length >= 4) {
             console.log('[pool] city=' + city + ' cityFilter kept=' + filtered.length + ' dropped=' + (allArticles.length - filtered.length));
@@ -1050,6 +1197,16 @@ async function buildCityPool(city, opts) {
             afterCityFilter = filtered.length;
         } else {
             console.log('[pool] city=' + city + ' cityFilter would leave only ' + filtered.length + ', keeping unfiltered pool');
+        }
+    }
+
+    // Strict (briefing) mode only: stop routine transit items flooding the pool.
+    // The picker (skipFilter) still shows everything — the editor decides there.
+    if (!skipFilter) {
+        var beforeTransportCap = allArticles.length;
+        allArticles = capTransportInPool(allArticles, MAX_TRANSPORT_IN_POOL);
+        if (allArticles.length !== beforeTransportCap) {
+            console.log('[pool] city=' + city + ' transportCap trimmed ' + (beforeTransportCap - allArticles.length) + ' routine transit items');
         }
     }
 
@@ -1115,7 +1272,7 @@ async function generateFreshBriefing(supabase, city) {
                         var key = (a.headline || '').toLowerCase().trim();
                         return key && !pickedSet[key];
                     });
-                    var quickHits = leftover.slice(0, quickHitsNeeded).map(function(a) {
+                    var quickHits = pickDiverse(leftover, quickHitsNeeded, editorPicks).map(function(a) {
                         return {
                             headline: a.headline,
                             summary: a.summary || a.description || '',
@@ -1168,7 +1325,7 @@ async function generateFreshBriefing(supabase, city) {
             // picks. Slots 5-7 fill from leftover pool articles whose headlines aren't
             // already in the picked set. Cheaper than a second briefing call and
             // ensures Quick Hits section never empty.
-            var picked = d2.stories;
+            var picked = rebalancePicks(d2.stories, allArticles);
             var pickedHeadlines = {};
             picked.forEach(function(s) {
                 if (s.headline) pickedHeadlines[s.headline.toLowerCase().trim()] = true;
@@ -1182,7 +1339,7 @@ async function generateFreshBriefing(supabase, city) {
                 });
                 // Take up to N quick hits, formatted to look like briefing-picked stories
                 // (briefing returns {headline, summary, source, sourceUrl, image, why?})
-                var quickHits = pool.slice(0, quickHitsNeeded).map(function(a) {
+                var quickHits = pickDiverse(pool, quickHitsNeeded, picked).map(function(a) {
                     return {
                         headline: a.headline,
                         summary: a.summary || a.description || '',
@@ -1295,6 +1452,15 @@ async function enrichStories(stories, city) {
     return stories;
 }
 
+// Cities switched off for sending (Nov 2026: Frankfurt). Subscribers in these
+// cities get NO email, rather than silently falling back to the Berlin edition.
+// Override with the DISABLED_CITIES env var (comma-separated), or set it to
+// "none" to re-enable every city. Rows stay in the waitlist untouched.
+var DISABLED_CITIES = (process.env.DISABLED_CITIES || 'frankfurt')
+    .split(',')
+    .map(function(c) { return c.trim().toLowerCase(); })
+    .filter(function(c) { return c && c !== 'none'; });
+
 async function getSubscribers(supabase) {
     var result = await supabase
         .from('waitlist')
@@ -1303,7 +1469,16 @@ async function getSubscribers(supabase) {
         .order('created_at', { ascending: true });
 
     if (result.error) throw new Error('Supabase: ' + result.error.message);
-    return result.data || [];
+    var rows = result.data || [];
+    if (!DISABLED_CITIES.length) return rows;
+
+    var active = rows.filter(function(r) {
+        return DISABLED_CITIES.indexOf(String(r.city || 'berlin').toLowerCase()) === -1;
+    });
+    if (active.length !== rows.length) {
+        console.log('[newsletter] DISABLED_CITIES=' + DISABLED_CITIES.join(',') + ' excluded ' + (rows.length - active.length) + ' subscriber(s)');
+    }
+    return active;
 }
 
 module.exports = async function handler(req, res) {
@@ -2291,11 +2466,11 @@ module.exports = async function handler(req, res) {
                 var failedCount = (recResp.data || []).filter(function(r) { return r.status === 'failed'; }).length;
 
                 // Count subscribers
-                var subResp = await supabase
-                    .from('waitlist')
-                    .select('id', { count: 'exact', head: true })
-                    .eq('unsubscribed', false);
-                var totalSubscribers = subResp.count || 0;
+                // Goes through getSubscribers so cities switched off via
+                // DISABLED_CITIES are excluded here exactly as in the send action.
+                // Otherwise allDone could never become true.
+                var healthSubs = await getSubscribers(supabase);
+                var totalSubscribers = healthSubs.length;
 
                 // Env state
                 var envEnabled = process.env.NEWSLETTER_ENABLED === 'true';
@@ -2305,7 +2480,7 @@ module.exports = async function handler(req, res) {
 
                 // Overall readiness signal for GitHub Actions
                 var ready = envEnabled && smtpConfigured && pendingCount > 0;
-                var allDone = totalSubscribers > 0 && sentCount === totalSubscribers;
+                var allDone = totalSubscribers > 0 && sentCount >= totalSubscribers;
 
                 return res.json({
                     ok: true,
